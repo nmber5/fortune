@@ -1,0 +1,3 @@
+[submodule "analysis/mytt"]
+	path = analysis/mytt
+	url = https://github.com/mpquant/MyTT.git
