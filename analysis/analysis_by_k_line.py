@@ -9,7 +9,7 @@ from mytt.MyTT import *
 
 stocking_trade_csvs_by_code_dir = STOCKING_TRADE_CSVS_BY_CODE_DIR
 
-stocking_trade_csvs_by_code_dir = '.cache/by_code/stockings/20251201'
+# stocking_trade_csvs_by_code_dir = '.cache/by_code/stockings/20251201'
 
 stock_csv_paths = sorted(glob.glob(os.path.join(stocking_trade_csvs_by_code_dir, '*.csv')))
 
