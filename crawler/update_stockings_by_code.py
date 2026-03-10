@@ -21,7 +21,7 @@ for code in tqdm(codes):
     try:
         if not os.path.exists(daily_trade_file_path):
             print(f'update {code} now ...')
-            time.sleep(1200/1000)
+            time.sleep(600/1000)
             stock_zh_a_hist_df = ts_pro.daily(ts_code=code,  
                                            adj='qfq', 
                                            start_date=PRE_TIME,
