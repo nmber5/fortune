@@ -19,3 +19,4 @@ bin-release/
 
 .vscode/settings.json
 __pycache__/
+.cache/

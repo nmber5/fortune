@@ -1,27 +1,28 @@
 import os
-import glob
+import sys
+
 from tqdm import tqdm
-import pandas as pd
 
-from common.basic_info import STOCKING_TRADE_CSVS_BY_CODE_DIR
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if PROJECT_ROOT not in sys.path:
+    sys.path.insert(0, PROJECT_ROOT)
 
-from mytt.MyTT import *
+from common.basic_info import STOCKING_DAILY_DB_PATH
+from common.daily_store import connect_daily_db, list_daily_codes, read_daily_for_code
 
-stocking_trade_csvs_by_code_dir = STOCKING_TRADE_CSVS_BY_CODE_DIR
+from analysis.mytt.MyTT import *
 
-# stocking_trade_csvs_by_code_dir = '.cache/by_code/stockings/20251201'
-
-stock_csv_paths = sorted(glob.glob(os.path.join(stocking_trade_csvs_by_code_dir, '*.csv')))
+conn = connect_daily_db(STOCKING_DAILY_DB_PATH)
+stock_codes = list_daily_codes(conn)
 
 buy_codes = []
 sell_codes = []
-for stock_csv_path in tqdm(stock_csv_paths):
-    code = os.path.basename(stock_csv_path).split('.')[0]
+for code in tqdm(stock_codes):
     
     # if code == '000761':
     #     print(code)
     
-    df = pd.read_csv(stock_csv_path)
+    df = read_daily_for_code(conn, code)
     
     if df.empty:
         continue

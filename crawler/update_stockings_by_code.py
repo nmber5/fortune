@@ -15,21 +15,18 @@ from common.basic_info import (
     DAILY_ADJ,
     PRE_TIME,
     STOCKING_CODE_CSV_PATH,
-    STOCKING_TRADE_CSVS_BY_CODE_DIR,
+    STOCKING_DAILY_DB_PATH,
     get_crawler_error_csv_path,
     get_ts_pro,
+)
+from common.daily_store import (
+    connect_daily_db,
+    get_latest_trade_date,
+    upsert_daily,
 )
 
 REQUEST_INTERVAL_SECONDS = 1200 / 1000
 TRADE_DATE_LOOKBACK_DAYS = 30
-REQUIRED_DAILY_COLUMNS = {
-    'ts_code', 'trade_date', 'open', 'high', 'low', 'close',
-    'pre_close', 'change', 'pct_chg', 'vol', 'amount'
-}
-CSV_COLUMNS = [
-    'ts_code', 'trade_date', 'open', 'high', 'low', 'close',
-    'pre_close', 'change', 'pct_chg', 'vol', 'amount'
-]
 
 
 def load_codes(stocking_code_csv_path):
@@ -37,48 +34,6 @@ def load_codes(stocking_code_csv_path):
     if 'ts_code' not in codes_df.columns:
         raise ValueError(f'{stocking_code_csv_path} missing ts_code column')
     return codes_df['ts_code'].dropna().drop_duplicates().tolist()
-
-
-def is_valid_daily_csv(daily_trade_file_path):
-    if not os.path.exists(daily_trade_file_path):
-        return False
-    try:
-        daily_df = pd.read_csv(daily_trade_file_path, nrows=1)
-    except Exception as err:
-        print(f'invalid existing csv {daily_trade_file_path}: {err}')
-        return False
-    return REQUIRED_DAILY_COLUMNS.issubset(daily_df.columns)
-
-
-def read_daily_csv(daily_trade_file_path):
-    if not os.path.exists(daily_trade_file_path):
-        return pd.DataFrame(columns=CSV_COLUMNS)
-
-    daily_df = pd.read_csv(daily_trade_file_path)
-    unnamed_columns = [col for col in daily_df.columns if col.startswith('Unnamed:')]
-    if unnamed_columns:
-        daily_df = daily_df.drop(columns=unnamed_columns)
-    return daily_df
-
-
-def write_daily_csv(stock_zh_a_hist_df, daily_trade_file_path):
-    tmp_file_path = f'{daily_trade_file_path}.tmp'
-    stock_zh_a_hist_df = stock_zh_a_hist_df[CSV_COLUMNS]
-    stock_zh_a_hist_df = stock_zh_a_hist_df.sort_values('trade_date', ascending=False)
-    stock_zh_a_hist_df.to_csv(tmp_file_path, index=False)
-    os.replace(tmp_file_path, daily_trade_file_path)
-
-
-def merge_daily_csv(existing_df, new_df):
-    if existing_df.empty:
-        merged_df = new_df.copy()
-    elif new_df.empty:
-        merged_df = existing_df.copy()
-    else:
-        merged_df = pd.concat([new_df, existing_df], ignore_index=True)
-
-    merged_df = merged_df.drop_duplicates(subset=['trade_date'], keep='first')
-    return merged_df.sort_values('trade_date', ascending=False)
 
 
 def get_daily_adj():
@@ -143,12 +98,6 @@ def get_next_start_date(latest_trade_date, open_dates):
     return None
 
 
-def get_latest_trade_date(daily_df):
-    if daily_df.empty or 'trade_date' not in daily_df.columns:
-        return None
-    return str(int(daily_df['trade_date'].max()))
-
-
 def fetch_daily_bar(ts_pro, code, start_date, end_date):
     adj = get_daily_adj()
     if adj in ('', 'none', 'no'):
@@ -165,12 +114,6 @@ def fetch_daily_bar(ts_pro, code, start_date, end_date):
     )
 
 
-def build_output_daily_df(existing_df, fetched_df):
-    if should_rebuild_for_adj():
-        return fetched_df
-    return merge_daily_csv(existing_df, fetched_df)
-
-
 def save_errors(errors, crawler_error_csv_path):
     if not errors:
         return
@@ -184,16 +127,14 @@ def main():
     target_trade_date, open_dates = get_target_trade_date(ts_pro)
     crawler_error_csv_path = get_crawler_error_csv_path(target_trade_date)
     codes = load_codes(STOCKING_CODE_CSV_PATH)
-    os.makedirs(STOCKING_TRADE_CSVS_BY_CODE_DIR, exist_ok=True)
+    conn = connect_daily_db(STOCKING_DAILY_DB_PATH)
 
     errors = []
     updated_count = 0
     skipped_count = 0
 
     for code in tqdm(codes):
-        daily_trade_file_path = os.path.join(STOCKING_TRADE_CSVS_BY_CODE_DIR, f'{code}.csv')
-        existing_df = read_daily_csv(daily_trade_file_path)
-        latest_trade_date = get_latest_trade_date(existing_df) if is_valid_daily_csv(daily_trade_file_path) else None
+        latest_trade_date = get_latest_trade_date(conn, code)
         start_date = get_next_start_date(latest_trade_date, open_dates)
         fetch_start_date = PRE_TIME if should_rebuild_for_adj() else start_date
 
@@ -207,8 +148,8 @@ def main():
             stock_zh_a_hist_df = fetch_daily_bar(ts_pro, code, fetch_start_date, target_trade_date)
             if stock_zh_a_hist_df is None or stock_zh_a_hist_df.empty:
                 raise ValueError(f'empty response when fetching {code}')
-            output_df = build_output_daily_df(existing_df, stock_zh_a_hist_df)
-            write_daily_csv(output_df, daily_trade_file_path)
+            rebuild_codes = [code] if should_rebuild_for_adj() else None
+            upsert_daily(conn, stock_zh_a_hist_df, rebuild_codes=rebuild_codes)
             updated_count += 1
             print(f'updated {code}.')
         except Exception as err:

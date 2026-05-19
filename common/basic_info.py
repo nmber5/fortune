@@ -11,7 +11,7 @@ DAILY_ADJ = os.getenv('FORTUNE_DAILY_ADJ', 'qfq')
 
 ROOT_DIR = os.getenv('FORTUNE_CACHE_DIR', '.cache')
 STOCKING_CODE_CSV_PATH = os.path.join(ROOT_DIR, 'all_stockings.csv')
-STOCKING_TRADE_CSVS_BY_CODE_DIR = os.path.join(ROOT_DIR, 'by_code', 'stockings')
+STOCKING_DAILY_DB_PATH = os.path.join(ROOT_DIR, 'stock_daily.sqlite')
 
 
 def get_crawler_error_csv_path(trade_date):
