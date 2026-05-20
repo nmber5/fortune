@@ -96,6 +96,53 @@ def read_daily_for_code(conn, ts_code):
     )
 
 
+def read_daily_for_code_between(conn, ts_code, start_date=None, end_date=None):
+    where_clauses = ['ts_code = ?']
+    params = [ts_code]
+    if start_date:
+        where_clauses.append('trade_date >= ?')
+        params.append(start_date)
+    if end_date:
+        where_clauses.append('trade_date <= ?')
+        params.append(end_date)
+
+    return pd.read_sql_query(
+        f'''
+        SELECT ts_code, trade_date, open, high, low, close,
+               pre_close, change, pct_chg, vol, amount
+        FROM stock_daily
+        WHERE {' AND '.join(where_clauses)}
+        ORDER BY trade_date DESC
+        ''',
+        conn,
+        params=params,
+    )
+
+
+def read_daily_between(conn, start_date=None, end_date=None):
+    where_clauses = []
+    params = []
+    if start_date:
+        where_clauses.append('trade_date >= ?')
+        params.append(start_date)
+    if end_date:
+        where_clauses.append('trade_date <= ?')
+        params.append(end_date)
+
+    where_sql = f'WHERE {" AND ".join(where_clauses)}' if where_clauses else ''
+    return pd.read_sql_query(
+        f'''
+        SELECT ts_code, trade_date, open, high, low, close,
+               pre_close, change, pct_chg, vol, amount
+        FROM stock_daily
+        {where_sql}
+        ORDER BY ts_code, trade_date
+        ''',
+        conn,
+        params=params,
+    )
+
+
 def list_daily_codes(conn):
     codes_df = pd.read_sql_query(
         'SELECT DISTINCT ts_code FROM stock_daily ORDER BY ts_code',

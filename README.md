@@ -8,6 +8,8 @@
 1. [获取股票代码](crawler/get_all_codes.py)
 2. [更新股票交易信息(daily)](crawler/update_stockings_by_code.py)
 3. [分析交易数据](analysis/analysis_by_k_line.py)
+4. [回测交易信号](analysis/backtest.py)
+5. [组合回测和参数搜索](analysis/portfolio_backtest.py)
 
 ##### 配置
 默认会读取当前日期作为目标日期，也可以用环境变量覆盖爬取范围和缓存目录：
@@ -28,6 +30,8 @@ export FORTUNE_STRICT_DAILY_GAP_CHECK=0
 ```bash
 conda run -n tushare python crawler/get_all_codes.py
 conda run -n tushare python crawler/update_stockings_by_code.py
+conda run -n tushare python analysis/backtest.py --start-date 20250101 --hold-days 5
+conda run -n tushare python analysis/portfolio_backtest.py --start-date 20250101 --end-date 20260519
 ```
 
 `FORTUNE_DAILY_ADJ` 默认为 `qfq`，通过 Tushare 的 `pro_bar` 做前复权；如需不复权可设置为 `none`。
@@ -41,3 +45,37 @@ conda run -n tushare python crawler/update_stockings_by_code.py
 默认不会严格要求每只股票覆盖所有市场交易日，因为停牌会天然缺少日线。需要排查数据库是否被手工删过中间日期时，可以临时设置 `FORTUNE_STRICT_DAILY_GAP_CHECK=1`，脚本会按已知交易日检查内部缺口并触发修复。
 
 Tushare 官方对未复权日线推荐按 `trade_date` 拉取全市场数据，例如 `pro.daily(trade_date='20200325')`，这种方式比逐个 `ts_code` 循环更省请求次数。当前项目默认需要 `qfq` 前复权，因此仍使用 `pro_bar` 按股票增量补齐；如果后续接受未复权数据，可以单独增加一个按交易日批量拉取并写入 SQLite 的模式。
+
+##### 回测
+`analysis/backtest.py` 会从 SQLite 读取日线数据，默认复用当前 K 线分析里的 `hammer_ma5` 买入信号：锤子线并且收盘价低于 MA5。回测默认在信号出现后的下一根日线开盘买入，持有 5 根日线后按收盘价卖出，并扣除单边 `0.1%` 成本。
+
+```bash
+conda run -n tushare python analysis/backtest.py --start-date 20250101 --end-date 20260519 --hold-days 5
+```
+
+交易明细和汇总指标会写入 `.cache/backtests/`，终端会输出交易次数、胜率、平均收益、盈亏比、profit factor 等单笔交易样本指标。快速试跑可以加 `--max-codes 100`。当前脚本衡量的是信号样本质量，还不是资金组合净值回测；组合仓位、每日调仓和资金曲线可以在这个基础上继续扩展。
+
+`analysis/portfolio_backtest.py` 会把信号转成组合资金曲线，用下一交易日开盘买入、固定持有期退出、最大持仓数和等权资金分配来模拟。当前内置的日 K 策略包括：
+
+- `momentum_120_20`: 过去约 120 日动量，跳过最近 20 日
+- `high_52w`: 接近 52 周高点的动量
+- `trend_ma`: MA20、MA60、MA120 多头趋势
+- `donchian_20` / `donchian_55`: 20/55 日通道突破
+- `reversal_5d`: 5 日超跌反转
+- `pullback_uptrend`: 上升趋势中的短线回调
+- `hammer_ma5`: 原有锤子线信号
+
+示例：
+
+```bash
+conda run -n tushare python analysis/portfolio_backtest.py \
+  --start-date 20250101 \
+  --end-date 20260519 \
+  --strategies momentum_120_20,high_52w,reversal_5d,pullback_uptrend,donchian_20,donchian_55 \
+  --hold-days-grid 3,5,10 \
+  --max-positions-grid 5,10,20 \
+  --min-amount-grid 100000
+```
+
+结果会写入 `.cache/backtests/portfolio_optimization_summary.csv`，最佳配置会额外输出资金曲线和交易明细。
+多策略全市场搜索时，脚本默认每次合并 2 个策略扫库；机器内存充足可以加 `--strategy-batch-size 0`，让所有策略共用同一轮数据扫描。
