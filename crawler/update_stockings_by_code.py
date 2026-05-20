@@ -3,6 +3,7 @@ import os
 import sys
 import pandas as pd
 import time
+import traceback
 import tushare as ts
 from tqdm import tqdm
 
@@ -21,19 +22,65 @@ from common.basic_info import (
 )
 from common.daily_store import (
     connect_daily_db,
+    find_daily_integrity_issues,
+    get_daily_row_count,
+    get_daily_sync_status,
     get_latest_trade_date,
+    list_known_trade_dates,
+    mark_daily_sync_checked,
     upsert_daily,
 )
 
-REQUEST_INTERVAL_SECONDS = 1200 / 1000
+REQUEST_INTERVAL_SECONDS = 1.5 * 1000 / 1000
 TRADE_DATE_LOOKBACK_DAYS = 30
+ERROR_TRACEBACK_LINES = 8
+ERROR_RECORD_COLUMNS = [
+    'ts_code', 'action', 'start_date', 'end_date', 'latest_trade_date',
+    'expected_start_date', 'daily_adj', 'request_interval_seconds',
+    'rebuild', 'integrity_issues', 'error', 'error_type', 'error_repr',
+    'error_args', 'error_cause', 'error_context', 'traceback_tail',
+]
+STRICT_MISSING_DATE_CHECK = (
+    os.getenv('FORTUNE_STRICT_DAILY_GAP_CHECK', '0').strip().lower()
+    in ('1', 'true', 'yes', 'y')
+)
 
 
-def load_codes(stocking_code_csv_path):
-    codes_df = pd.read_csv(stocking_code_csv_path)
+def normalize_trade_date(value):
+    if pd.isna(value):
+        return ''
+    date_text = str(value).strip()
+    if date_text.endswith('.0'):
+        date_text = date_text[:-2]
+    date_text = date_text[:8]
+    return date_text if len(date_text) == 8 and date_text.isdigit() else ''
+
+
+def load_stocks(stocking_code_csv_path):
+    codes_df = pd.read_csv(
+        stocking_code_csv_path,
+        dtype={'ts_code': str, 'list_date': str},
+    )
     if 'ts_code' not in codes_df.columns:
         raise ValueError(f'{stocking_code_csv_path} missing ts_code column')
-    return codes_df['ts_code'].dropna().drop_duplicates().tolist()
+    if 'list_date' not in codes_df.columns:
+        codes_df['list_date'] = ''
+
+    stocks = []
+    for _, row in codes_df.dropna(subset=['ts_code']).drop_duplicates('ts_code').iterrows():
+        stocks.append({
+            'ts_code': row['ts_code'],
+            'list_date': normalize_trade_date(row.get('list_date', '')),
+        })
+    return stocks
+
+
+def get_expected_start_date(list_date):
+    return list_date if list_date and list_date > PRE_TIME else PRE_TIME
+
+
+def is_checked_through(status, target_trade_date):
+    return bool(status and status['checked_trade_date'] >= target_trade_date)
 
 
 def get_daily_adj():
@@ -114,11 +161,53 @@ def fetch_daily_bar(ts_pro, code, start_date, end_date):
     )
 
 
+def format_exception_tail(err):
+    lines = traceback.format_exception(type(err), err, err.__traceback__)
+    tail = ''.join(lines).strip().splitlines()[-ERROR_TRACEBACK_LINES:]
+    return ' | '.join(line.strip() for line in tail)
+
+
+def build_error_record(
+    err,
+    code,
+    action,
+    fetch_start_date,
+    target_trade_date,
+    latest_trade_date,
+    expected_start_date,
+    integrity_issues,
+    rebuild_codes,
+):
+    return {
+        'ts_code': code,
+        'action': action,
+        'start_date': fetch_start_date,
+        'end_date': target_trade_date,
+        'latest_trade_date': latest_trade_date,
+        'expected_start_date': expected_start_date,
+        'daily_adj': get_daily_adj() or 'none',
+        'request_interval_seconds': REQUEST_INTERVAL_SECONDS,
+        'rebuild': bool(rebuild_codes),
+        'integrity_issues': '; '.join(integrity_issues),
+        'error': str(err),
+        'error_type': type(err).__name__,
+        'error_repr': repr(err),
+        'error_args': repr(getattr(err, 'args', ())),
+        'error_cause': repr(err.__cause__) if err.__cause__ else '',
+        'error_context': repr(err.__context__) if err.__context__ else '',
+        'traceback_tail': format_exception_tail(err),
+    }
+
+
 def save_errors(errors, crawler_error_csv_path):
+    error_df = pd.DataFrame(errors, columns=ERROR_RECORD_COLUMNS)
     if not errors:
+        if os.path.exists(crawler_error_csv_path):
+            error_df.to_csv(crawler_error_csv_path, index=False)
+            print(f'cleared crawler errors at {crawler_error_csv_path}')
         return
     os.makedirs(os.path.dirname(crawler_error_csv_path), exist_ok=True)
-    pd.DataFrame(errors).to_csv(crawler_error_csv_path, index=False)
+    error_df.to_csv(crawler_error_csv_path, index=False)
     print(f'saved {len(errors)} crawler errors to {crawler_error_csv_path}')
 
 
@@ -126,46 +215,107 @@ def main():
     ts_pro = get_ts_pro()
     target_trade_date, open_dates = get_target_trade_date(ts_pro)
     crawler_error_csv_path = get_crawler_error_csv_path(target_trade_date)
-    codes = load_codes(STOCKING_CODE_CSV_PATH)
+    stocks = load_stocks(STOCKING_CODE_CSV_PATH)
     conn = connect_daily_db(STOCKING_DAILY_DB_PATH)
+    expected_trade_dates = open_dates
+    if expected_trade_dates is None:
+        expected_trade_dates = list_known_trade_dates(conn, PRE_TIME, target_trade_date)
 
     errors = []
     updated_count = 0
+    repaired_count = 0
     skipped_count = 0
 
-    for code in tqdm(codes):
+    for stock in tqdm(stocks):
+        code = stock['ts_code']
+        expected_start_date = get_expected_start_date(stock.get('list_date', ''))
+        if expected_start_date > target_trade_date:
+            skipped_count += 1
+            continue
+
         latest_trade_date = get_latest_trade_date(conn, code)
-        start_date = get_next_start_date(latest_trade_date, open_dates)
-        fetch_start_date = PRE_TIME if should_rebuild_for_adj() else start_date
+        sync_status = get_daily_sync_status(conn, code)
+        integrity_issues = find_daily_integrity_issues(
+            conn,
+            code,
+            expected_start_date,
+            target_trade_date,
+            expected_trade_dates=expected_trade_dates,
+            check_missing_dates=STRICT_MISSING_DATE_CHECK,
+        )
+        if sync_status:
+            row_count = get_daily_row_count(conn, code)
+            if row_count != sync_status['row_count']:
+                integrity_issues.append(
+                    f'row count changed since last check '
+                    f'({sync_status["row_count"]} -> {row_count})'
+                )
+
+        needs_repair = bool(integrity_issues)
+        if needs_repair:
+            start_date = expected_start_date
+            fetch_start_date = expected_start_date
+            rebuild_codes = [code]
+        elif latest_trade_date and is_checked_through(sync_status, target_trade_date):
+            skipped_count += 1
+            continue
+        else:
+            start_date = get_next_start_date(latest_trade_date, open_dates)
+            if latest_trade_date is None:
+                start_date = expected_start_date
+            fetch_start_date = (
+                expected_start_date
+                if should_rebuild_for_adj() or latest_trade_date is None
+                else start_date
+            )
+            rebuild_codes = [code] if should_rebuild_for_adj() else None
 
         if start_date is None or start_date > target_trade_date:
+            mark_daily_sync_checked(conn, code, target_trade_date)
             skipped_count += 1
             continue
 
         try:
-            print(f'update {code} from {fetch_start_date} to {target_trade_date} now ...')
+            action = 'repair' if needs_repair else 'update'
+            if needs_repair:
+                print(f'repair {code}: {"; ".join(integrity_issues)}')
+            print(f'{action} {code} from {fetch_start_date} to {target_trade_date} now ...')
             time.sleep(REQUEST_INTERVAL_SECONDS)
             stock_zh_a_hist_df = fetch_daily_bar(ts_pro, code, fetch_start_date, target_trade_date)
             if stock_zh_a_hist_df is None or stock_zh_a_hist_df.empty:
+                if latest_trade_date and not needs_repair:
+                    mark_daily_sync_checked(conn, code, target_trade_date)
+                    skipped_count += 1
+                    print(f'no new daily rows for {code}; marked checked.')
+                    continue
                 raise ValueError(f'empty response when fetching {code}')
-            rebuild_codes = [code] if should_rebuild_for_adj() else None
             upsert_daily(conn, stock_zh_a_hist_df, rebuild_codes=rebuild_codes)
-            updated_count += 1
-            print(f'updated {code}.')
+            mark_daily_sync_checked(conn, code, target_trade_date)
+            if needs_repair:
+                repaired_count += 1
+                print(f'repaired {code}.')
+            else:
+                updated_count += 1
+                print(f'updated {code}.')
         except Exception as err:
             print(f'error happened when updating {code}: {err}')
-            errors.append({
-                'ts_code': code,
-                'start_date': fetch_start_date,
-                'end_date': target_trade_date,
-                'error': str(err),
-            })
+            errors.append(build_error_record(
+                err,
+                code,
+                action,
+                fetch_start_date,
+                target_trade_date,
+                latest_trade_date,
+                expected_start_date,
+                integrity_issues,
+                rebuild_codes,
+            ))
             continue
 
     save_errors(errors, crawler_error_csv_path)
     print(
         f'done. date={target_trade_date}, updated={updated_count}, '
-        f'skipped={skipped_count}, errors={len(errors)}'
+        f'repaired={repaired_count}, skipped={skipped_count}, errors={len(errors)}'
     )
 
 
