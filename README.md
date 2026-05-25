@@ -12,6 +12,8 @@
 5. [组合回测和参数搜索](analysis/portfolio_backtest.py)
 
 ##### 配置
+Tushare token 必须通过环境变量 `TUSHARE_TOKEN` 提供，不要写进代码或提交到 Git。可以复制 `.env.example` 为本地 `.env`，再按你的 shell/运行方式加载；`.env` 已加入 `.gitignore`。
+
 默认会读取当前日期作为目标日期，也可以用环境变量覆盖爬取范围和缓存目录：
 
 ```bash
@@ -21,6 +23,8 @@ export FORTUNE_CACHE_DIR=.cache
 export FORTUNE_LOOKBACK_YEARS=2
 export FORTUNE_DAILY_ADJ=qfq
 export FORTUNE_STRICT_DAILY_GAP_CHECK=0
+export FORTUNE_DAILY_FETCH_WORKERS=2
+export FORTUNE_DAILY_REQUEST_INTERVAL_SECONDS=0.35
 ```
 
 日线数据会长期保存到 SQLite 数据库 `.cache/stock_daily.sqlite` 的 `stock_daily` 表，主键是 `(ts_code, trade_date)`。脚本支持断点续跑：会读取每只股票在数据库中的最新 `trade_date` 和检查状态，判断是否需要更新；失败记录会写入 `.cache/crawler_errors/daily_{实际交易日}.csv`，包含接口参数、异常类型、异常内容和 traceback 尾部。同一天重跑无错误时，会用空表头覆盖旧错误文件，避免历史失败记录误导检查。
@@ -43,6 +47,8 @@ conda run -n tushare python analysis/portfolio_backtest.py --start-date 20250101
 每次更新前会检查已入库数据的基本完整性：日期格式、空值、价格区间、成交量/成交额、明显缺失的起始历史，以及上次检查后的行数变化。如果发现异常，会自动重拉该股票窗口内数据并覆盖修复。`stock_daily_sync_status` 会记录每只股票已经检查到哪个交易日，停牌等没有新日线的股票不会在同一天反复重拉。
 
 默认不会严格要求每只股票覆盖所有市场交易日，因为停牌会天然缺少日线。需要排查数据库是否被手工删过中间日期时，可以临时设置 `FORTUNE_STRICT_DAILY_GAP_CHECK=1`，脚本会按已知交易日检查内部缺口并触发修复。
+
+逐只股票拉取日线时，脚本默认使用 2 个线程并发请求 Tushare，并用 `FORTUNE_DAILY_REQUEST_INTERVAL_SECONDS` 控制全局请求启动间隔。`FORTUNE_DAILY_ADJ=qfq` 会通过 `pro_bar` 访问 `adj_factor`，2000 积分档限制是 200 次/分钟，因此默认间隔设为 0.35 秒，约 171 次/分钟并留出余量；如果仍遇到接口限频错误，可以调低 `FORTUNE_DAILY_FETCH_WORKERS` 或调大请求间隔。
 
 Tushare 官方对未复权日线推荐按 `trade_date` 拉取全市场数据，例如 `pro.daily(trade_date='20200325')`，这种方式比逐个 `ts_code` 循环更省请求次数。当前项目默认需要 `qfq` 前复权，因此仍使用 `pro_bar` 按股票增量补齐；如果后续接受未复权数据，可以单独增加一个按交易日批量拉取并写入 SQLite 的模式。
 

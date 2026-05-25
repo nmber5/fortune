@@ -5,6 +5,10 @@ import pandas as pd
 import time
 import traceback
 import tushare as ts
+import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from dataclasses import dataclass
+from typing import Optional
 from tqdm import tqdm
 
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -31,7 +35,8 @@ from common.daily_store import (
     upsert_daily,
 )
 
-REQUEST_INTERVAL_SECONDS = 1.5 * 1000 / 1000
+REQUEST_INTERVAL_SECONDS = float(os.getenv('FORTUNE_DAILY_REQUEST_INTERVAL_SECONDS', '0.35'))
+FETCH_WORKERS = int(os.getenv('FORTUNE_DAILY_FETCH_WORKERS', '2'))
 TRADE_DATE_LOOKBACK_DAYS = 30
 ERROR_TRACEBACK_LINES = 8
 ERROR_RECORD_COLUMNS = [
@@ -44,6 +49,29 @@ STRICT_MISSING_DATE_CHECK = (
     os.getenv('FORTUNE_STRICT_DAILY_GAP_CHECK', '0').strip().lower()
     in ('1', 'true', 'yes', 'y')
 )
+_THREAD_LOCAL = threading.local()
+_REQUEST_LOCK = threading.Lock()
+_NEXT_REQUEST_AT = 0.0
+
+
+@dataclass
+class FetchTask:
+    code: str
+    action: str
+    fetch_start_date: str
+    target_trade_date: str
+    latest_trade_date: str
+    expected_start_date: str
+    integrity_issues: list
+    rebuild_codes: Optional[list]
+    needs_repair: bool
+
+
+@dataclass
+class FetchResult:
+    task: FetchTask
+    daily_df: Optional[pd.DataFrame] = None
+    error: Optional[Exception] = None
 
 
 def normalize_trade_date(value):
@@ -161,6 +189,38 @@ def fetch_daily_bar(ts_pro, code, start_date, end_date):
     )
 
 
+def get_thread_ts_pro():
+    if not hasattr(_THREAD_LOCAL, 'ts_pro'):
+        _THREAD_LOCAL.ts_pro = get_ts_pro()
+    return _THREAD_LOCAL.ts_pro
+
+
+def wait_for_request_slot():
+    global _NEXT_REQUEST_AT
+
+    with _REQUEST_LOCK:
+        now = time.monotonic()
+        wait_seconds = max(0.0, _NEXT_REQUEST_AT - now)
+        _NEXT_REQUEST_AT = max(now, _NEXT_REQUEST_AT) + REQUEST_INTERVAL_SECONDS
+
+    if wait_seconds:
+        time.sleep(wait_seconds)
+
+
+def fetch_task(task):
+    try:
+        wait_for_request_slot()
+        daily_df = fetch_daily_bar(
+            get_thread_ts_pro(),
+            task.code,
+            task.fetch_start_date,
+            task.target_trade_date,
+        )
+        return FetchResult(task=task, daily_df=daily_df)
+    except Exception as err:
+        return FetchResult(task=task, error=err)
+
+
 def format_exception_tail(err):
     lines = traceback.format_exception(type(err), err, err.__traceback__)
     tail = ''.join(lines).strip().splitlines()[-ERROR_TRACEBACK_LINES:]
@@ -225,8 +285,9 @@ def main():
     updated_count = 0
     repaired_count = 0
     skipped_count = 0
+    fetch_tasks = []
 
-    for stock in tqdm(stocks):
+    for stock in tqdm(stocks, desc='plan daily fetches'):
         code = stock['ts_code']
         expected_start_date = get_expected_start_date(stock.get('list_date', ''))
         if expected_start_date > target_trade_date:
@@ -275,42 +336,67 @@ def main():
             skipped_count += 1
             continue
 
-        try:
-            action = 'repair' if needs_repair else 'update'
-            if needs_repair:
-                print(f'repair {code}: {"; ".join(integrity_issues)}')
-            print(f'{action} {code} from {fetch_start_date} to {target_trade_date} now ...')
-            time.sleep(REQUEST_INTERVAL_SECONDS)
-            stock_zh_a_hist_df = fetch_daily_bar(ts_pro, code, fetch_start_date, target_trade_date)
-            if stock_zh_a_hist_df is None or stock_zh_a_hist_df.empty:
-                if latest_trade_date and not needs_repair:
-                    mark_daily_sync_checked(conn, code, target_trade_date)
-                    skipped_count += 1
-                    print(f'no new daily rows for {code}; marked checked.')
-                    continue
-                raise ValueError(f'empty response when fetching {code}')
-            upsert_daily(conn, stock_zh_a_hist_df, rebuild_codes=rebuild_codes)
-            mark_daily_sync_checked(conn, code, target_trade_date)
-            if needs_repair:
-                repaired_count += 1
-                print(f'repaired {code}.')
-            else:
-                updated_count += 1
-                print(f'updated {code}.')
-        except Exception as err:
-            print(f'error happened when updating {code}: {err}')
-            errors.append(build_error_record(
-                err,
-                code,
-                action,
-                fetch_start_date,
-                target_trade_date,
-                latest_trade_date,
-                expected_start_date,
-                integrity_issues,
-                rebuild_codes,
-            ))
-            continue
+        action = 'repair' if needs_repair else 'update'
+        if needs_repair:
+            print(f'repair {code}: {"; ".join(integrity_issues)}')
+        fetch_tasks.append(FetchTask(
+            code=code,
+            action=action,
+            fetch_start_date=fetch_start_date,
+            target_trade_date=target_trade_date,
+            latest_trade_date=latest_trade_date,
+            expected_start_date=expected_start_date,
+            integrity_issues=integrity_issues,
+            rebuild_codes=rebuild_codes,
+            needs_repair=needs_repair,
+        ))
+
+    worker_count = max(1, FETCH_WORKERS)
+    if fetch_tasks:
+        print(
+            f'fetching {len(fetch_tasks)} stocks with {worker_count} workers, '
+            f'request_interval={REQUEST_INTERVAL_SECONDS}s ...'
+        )
+
+    with ThreadPoolExecutor(max_workers=worker_count) as executor:
+        futures = [executor.submit(fetch_task, task) for task in fetch_tasks]
+        for future in tqdm(as_completed(futures), total=len(futures), desc='fetch daily bars'):
+            result = future.result()
+            task = result.task
+            try:
+                if result.error:
+                    raise result.error
+
+                if result.daily_df is None or result.daily_df.empty:
+                    if task.latest_trade_date and not task.needs_repair:
+                        mark_daily_sync_checked(conn, task.code, target_trade_date)
+                        skipped_count += 1
+                        print(f'no new daily rows for {task.code}; marked checked.')
+                        continue
+                    raise ValueError(f'empty response when fetching {task.code}')
+
+                upsert_daily(conn, result.daily_df, rebuild_codes=task.rebuild_codes)
+                mark_daily_sync_checked(conn, task.code, target_trade_date)
+                if task.needs_repair:
+                    repaired_count += 1
+                    print(f'repaired {task.code}.')
+                else:
+                    updated_count += 1
+                    print(f'updated {task.code}.')
+            except Exception as err:
+                print(f'error happened when updating {task.code}: {err}')
+                errors.append(build_error_record(
+                    err,
+                    task.code,
+                    task.action,
+                    task.fetch_start_date,
+                    task.target_trade_date,
+                    task.latest_trade_date,
+                    task.expected_start_date,
+                    task.integrity_issues,
+                    task.rebuild_codes,
+                ))
+                continue
 
     save_errors(errors, crawler_error_csv_path)
     print(
